@@ -21,6 +21,7 @@ Never logs audio, text or tokens.
 from __future__ import annotations
 
 import asyncio
+import copy
 import hmac
 import json
 import logging
@@ -105,6 +106,7 @@ def _load_models() -> None:
         from nemo.collections.asr.models.sortformer_diar_models import SortformerEncLabelModel
         from nemo.collections.asr.parts.utils.multispk_transcribe_utils import (
             configure_diar_streaming, validate_feature_frame_strides)
+        from nemo.collections.asr.parts.utils.streaming_utils import CacheAwareStreamingAudioBuffer
         logging.getLogger("nemo_logger").setLevel(logging.WARNING)
         t0 = time.time()
         torch.cuda.set_device(torch.device(DEVICE))
@@ -128,7 +130,8 @@ def _load_models() -> None:
         cache = round(cache * stride * SR)
         M.update(asr=asr, diar=diar, cfg=cfg, hop=hop, cache=cache, frame=hop + cache,
                  prompts=prompts, spkcache_len=int(diar.sortformer_modules.spkcache_len),
-                 cur_lang=None)
+                 cur_lang=None,
+                 abuf=CacheAwareStreamingAudioBuffer(model=asr, online_normalization=False))
         state["loaded_s"] = round(time.time() - t0, 1)
         logj("models loaded", seconds=state["loaded_s"], asr=ASR_MODEL, diar=DIAR_MODEL,
              device=DEVICE, att_context=ATT_CONTEXT, hop_s=hop / SR,
@@ -196,14 +199,15 @@ class Session:
 
     def __init__(self, language: str, max_speakers: int, split_first: bool = False):
         from nemo.collections.asr.parts.utils.multispk_transcribe_utils import SpeakerTaggedASR
-        from nemo.collections.asr.parts.utils.streaming_utils import CacheAwareStreamingAudioBuffer
         cfg = _base_cfg(max_speakers, single=False if split_first else None)
         cfg.spkcache_len = M["spkcache_len"]
         self.language = language
         self.streamer = SpeakerTaggedASR(cfg, M["asr"], M["diar"])
         if split_first:
             _split_first_speaker(self.streamer)
-        self.abuf = CacheAwareStreamingAudioBuffer(model=M["asr"], online_normalization=False)
+        # Only its preprocess_audio is used: share the (stateless) preprocessor. Building one
+        # deep-copies the whole ASR config, 0.5-1.3 s per session on the GPU thread.
+        self.abuf = copy.copy(M["abuf"])
         self._lock = threading.Lock()
         self._pending = np.zeros(M["cache"], dtype=np.float32)
         self.step_num = 0
